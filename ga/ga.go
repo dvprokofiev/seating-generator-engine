@@ -376,7 +376,11 @@ func CrossOver(r *rand.Rand, parent1, parent2, child []int, used []bool) {
 func localSearch(r *rand.Rand, seating []int, config ClassConfig, w Weights, friends, enemies SocialMap, staticScores []float64, nStudents int, friendsCount []int, enemiesCount []int, opt []optStudent) {
 	N := len(seating)
 	currentFit := fitness(seating, config, w, friends, enemies, staticScores, nStudents, friendsCount, enemiesCount)
-	for i := 0; i < 30; i++ {
+	searchIters := N // scale local search with classroom size
+	if searchIters < 50 {
+		searchIters = 50
+	}
+	for i := 0; i < searchIters; i++ {
 		idx1, idx2 := r.Intn(N), r.Intn(N)
 		if idx1 == idx2 {
 			continue
@@ -391,9 +395,11 @@ func localSearch(r *rand.Rand, seating []int, config ClassConfig, w Weights, fri
 	}
 }
 
-func SwapMutation(r *rand.Rand, seating []int) {
-	i1, i2 := r.Intn(len(seating)), r.Intn(len(seating))
-	seating[i1], seating[i2] = seating[i2], seating[i1]
+func SwapMutation(r *rand.Rand, seating []int, numSwaps int) {
+	for i := 0; i < numSwaps; i++ {
+		i1, i2 := r.Intn(len(seating)), r.Intn(len(seating))
+		seating[i1], seating[i2] = seating[i2], seating[i1]
+	}
 }
 
 func tournamentSelection(r *rand.Rand, scores []float64, k int) int {
@@ -518,8 +524,13 @@ func RunGA(req Request) ([]Response, float64, int) {
 
 		// Adaptive Mutation Rate: Increase if we are stuck
 		mutationRate := 0.15
+		mutationSwaps := 1
 		if stagnationCounter > 50 {
 			mutationRate = 0.4 // "Shake" the population to escape local optima
+			mutationSwaps = 1 + (stagnationCounter / 50)
+			if mutationSwaps > 5 {
+				mutationSwaps = 5 // Cap at 5 swaps max
+			}
 		}
 
 		copy(newPop[0], population[iBest])
@@ -544,7 +555,7 @@ func RunGA(req Request) ([]Response, float64, int) {
 					p2Idx := tournamentSelection(r, scores, 3)
 					CrossOver(r, population[p1Idx], population[p2Idx], newPop[i], usedBufs[i])
 					if r.Float64() < mutationRate {
-						SwapMutation(r, newPop[i])
+						SwapMutation(r, newPop[i], mutationSwaps)
 					}
 				}
 			}(start, end, rands[w])
