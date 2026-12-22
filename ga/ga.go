@@ -659,3 +659,85 @@ func getSatisfactionDetails(seating []int, row, col, studentIndex int, w Weights
 
 	return details
 }
+
+// `Prepared` holds precomputed `ga` lookup tables so external solvers can reuse the exact same objective
+type Prepared struct {
+	Req          Request
+	Weights      Weights
+	StaticScores []float64
+	Friends      SocialMap
+	Enemies      SocialMap
+	FriendsCount []int
+	EnemiesCount []int
+	opt          []optStudent
+}
+
+// `Prepare` builds lookup tables and social maps for `req` using `ga`'s formulas
+func Prepare(req Request) Prepared {
+	rows, cols := req.ClassConfig.Rows, req.ClassConfig.Columns
+	nSeats := rows * cols
+	nStudents := len(req.Students)
+	weights := calculateWeights(req.PriorityWeights)
+
+	idToIndex := make(map[int]int, nStudents)
+	opt := make([]optStudent, nStudents)
+	toSet := func(vals []int) map[int]bool {
+		r := make(map[int]bool, len(vals))
+		for _, v := range vals {
+			r[v] = true
+		}
+		return r
+	}
+	for i, s := range req.Students {
+		idToIndex[s.ID] = i
+		opt[i] = optStudent{
+			Student: s, index: i,
+			pCols: toSet(s.PreferredColumns), pRows: toSet(s.PreferredRows),
+			mCols: toSet(s.MedicalPreferredColumns), mRows: toSet(s.MedicalPreferredRows),
+		}
+	}
+
+	staticScores := make([]float64, nStudents*nSeats)
+	for i := 0; i < nStudents; i++ {
+		for seatIdx := 0; seatIdx < nSeats; seatIdx++ {
+			r, c := seatIdx/cols, seatIdx%cols
+			staticScores[i*nSeats+seatIdx] = checkPref(opt[i], r, c, req.ClassConfig)*weights.PrefBonus +
+				scorePosition(r, rows)*weights.RowBonus +
+				checkMed(opt[i], r, c, req.ClassConfig)*weights.MedPenalty
+		}
+	}
+
+	friends, enemies, friendsCount, enemiesCount := buildSocialMap(req, idToIndex)
+	return Prepared{
+		Req:          req,
+		Weights:      weights,
+		StaticScores: staticScores,
+		Friends:      friends,
+		Enemies:      enemies,
+		FriendsCount: friendsCount,
+		EnemiesCount: enemiesCount,
+		opt:          opt,
+	}
+}
+
+// `EvaluateSeating` scores `seating` with `ga`'s exact fitness and builds `[]Response`
+func (p Prepared) EvaluateSeating(seating []int) ([]Response, float64) {
+	cfg := p.Req.ClassConfig
+	nSeats := cfg.Rows * cfg.Columns
+	nStudents := len(p.opt)
+	bestAns := fitness(seating, cfg, p.Weights, p.Friends, p.Enemies, p.StaticScores, nStudents, p.FriendsCount, p.EnemiesCount)
+	response := make([]Response, nSeats)
+	for i, studentIdx := range seating {
+		row, col := i/cfg.Columns, i%cfg.Columns
+		if studentIdx >= nStudents || studentIdx < 0 {
+			response[i] = Response{SeatID: i, Row: row, Column: col, Student: "-", StudentID: -1}
+			continue
+		}
+		response[i] = Response{
+			SeatID: i, Row: row, Column: col,
+			Student: p.opt[studentIdx].Name, StudentID: p.opt[studentIdx].ID,
+			Satisfaction: getSatisfactionDetails(seating, row, col, studentIdx, p.Weights, cfg, p.Friends, p.Enemies, p.FriendsCount, p.EnemiesCount, p.opt),
+		}
+	}
+	return response, bestAns
+}
