@@ -84,13 +84,9 @@ func generateSeatingHandler(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	if len(req.Students) > 80 {
-		http.Error(w, "Too much students!", http.StatusBadRequest)
-		log.Printf("Task: %d - canceled - too much students", len(req.Students))
-		return
-	} else if len(req.Students) > req.ClassConfig.Columns*req.ClassConfig.Rows {
-		http.Error(w, "Classroom is too small for this much students", http.StatusBadRequest)
-		log.Printf("Task: %d - canceled - classroom is too small for this much students", len(req.Students))
+	if err := validateRequest(req); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		log.Printf("Task: %d - canceled - %v", len(req.Students), err)
 		return
 	}
 	log.Printf("Task: %d students, config %dx%d",
