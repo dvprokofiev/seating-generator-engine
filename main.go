@@ -12,7 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
-	"seating-generator/ga"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -26,19 +26,12 @@ const (
 	defaultAcquireTimeout = 15 * time.Second
 )
 
-type Response struct {
-	Seating []ga.Response
-	Fitness float64
-	Date    int64
-	ID      string
-}
-
 // `Server` holds HTTP handler dependencies and concurrency state
 type Server struct {
 	allowedOrigin  string
 	sem            chan struct{}
 	acquireTimeout time.Duration
-	solve          func(ga.Request) ([]ga.Response, float64, int)
+	solve          func(Request) ([]SeatResponse, float64, int, error)
 }
 
 func main() {
@@ -52,11 +45,21 @@ func main() {
 		log.Printf("Using PORT from environment: %s", port)
 	}
 
+	budget := defaultSolveBudget
+	if ms, err := strconv.Atoi(os.Getenv("ARRANGIO_BUDGET_MS")); err == nil && ms > 0 {
+		budget = time.Duration(ms) * time.Millisecond
+	}
+
 	srv := &Server{
 		allowedOrigin:  os.Getenv("ALLOWED_ORIGIN"),
 		sem:            make(chan struct{}, runtime.NumCPU()),
 		acquireTimeout: defaultAcquireTimeout,
-		solve:          ga.RunGA,
+		solve: func(req Request) ([]SeatResponse, float64, int, error) {
+			return solveSeating(req, solveConfig{
+				Budget: budget,
+				Seed:   time.Now().UnixNano(),
+			})
+		},
 	}
 
 	httpSrv := &http.Server{
@@ -136,7 +139,7 @@ func (s *Server) generateSeatingHandler(w http.ResponseWriter, r *http.Request) 
 	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
-	var req ga.Request
+	var req Request
 	decoder := json.NewDecoder(r.Body)
 	if err := decoder.Decode(&req); err != nil {
 		log.Printf("JSON Decode Error: %v", err)
@@ -176,13 +179,18 @@ func (s *Server) generateSeatingHandler(w http.ResponseWriter, r *http.Request) 
 
 	log.Printf("Task: %d students, config %dx%d",
 		len(req.Students), req.ClassConfig.Rows, req.ClassConfig.Columns)
-	seating, fitness, totalGens := s.solve(req)
+	seating, fitness, iters, err := s.solve(req)
+	if err != nil {
+		log.Printf("Solver Error: %v", err)
+		http.Error(w, "Failed to generate seating", http.StatusInternalServerError)
+		return
+	}
 	if seating == nil {
-		log.Println("GA returned nil seating")
+		log.Println("Solver returned nil seating")
 		http.Error(w, "Invalid input or no solution found", http.StatusBadRequest)
 		return
 	}
-	log.Printf("Solved: Fitness=%f, took %d generations", fitness, totalGens)
+	log.Printf("Solved: Fitness=%f, took %d iterations", fitness, iters)
 	response := Response{
 		Seating: seating,
 		Fitness: fitness,

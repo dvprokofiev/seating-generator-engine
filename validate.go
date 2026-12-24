@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"seating-generator/ga"
 )
 
 const (
@@ -17,8 +16,8 @@ const (
 	maxStudents = 80
 )
 
-// `validateRequest` checks bounds and invariants of `req` before running GA
-func validateRequest(req ga.Request) error {
+// `validateRequest` checks bounds and invariants of `req` before solving
+func validateRequest(req Request) error {
 	rows := req.ClassConfig.Rows
 	cols := req.ClassConfig.Columns
 
@@ -27,6 +26,11 @@ func validateRequest(req ga.Request) error {
 	}
 	if cols < minGridDim || cols > maxGridDim {
 		return fmt.Errorf("columns must be between %d and %d", minGridDim, maxGridDim)
+	}
+
+	dt := req.ClassConfig.DeskType
+	if dt != "" && dt != deskDouble && dt != deskSingle {
+		return fmt.Errorf("invalid deskType %q: must be %q or %q", dt, deskDouble, deskSingle)
 	}
 
 	seats := rows * cols

@@ -6,18 +6,18 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
-	"seating-generator/ga"
 	"strings"
 	"testing"
 	"time"
 )
 
-func newTestServer(allowedOrigin string, maxConcurrent int, solve func(ga.Request) ([]ga.Response, float64, int)) *Server {
+func newTestServer(allowedOrigin string, maxConcurrent int, solve func(Request) ([]SeatResponse, float64, int, error)) *Server {
 	if solve == nil {
-		solve = func(_ ga.Request) ([]ga.Response, float64, int) {
-			return []ga.Response{{SeatID: 0, Row: 0, Column: 0, Student: "A", StudentID: 1}}, 1.0, 1
+		solve = func(_ Request) ([]SeatResponse, float64, int, error) {
+			return []SeatResponse{{SeatID: 0, Row: 0, Column: 0, Student: "A", StudentID: 1}}, 1.0, 1, nil
 		}
 	}
 	return &Server{
@@ -142,14 +142,14 @@ func TestGenerateSeatingInvalidJSONDoesNotLeakErrors(t *testing.T) {
 func TestGenerateSeatingConcurrencyLimit(t *testing.T) {
 	entered := make(chan struct{})
 	release := make(chan struct{})
-	srv := newTestServer("", 1, func(_ ga.Request) ([]ga.Response, float64, int) {
+	srv := newTestServer("", 1, func(_ Request) ([]SeatResponse, float64, int, error) {
 		select {
 		case <-entered:
 		default:
 			close(entered)
 		}
 		<-release
-		return []ga.Response{{SeatID: 0, Row: 0, Column: 0, Student: "A", StudentID: 1}}, 0.9, 5
+		return []SeatResponse{{SeatID: 0, Row: 0, Column: 0, Student: "A", StudentID: 1}}, 0.9, 5, nil
 	})
 	handler := srv.routes()
 
@@ -197,14 +197,14 @@ func TestGenerateSeatingConcurrencyLimit(t *testing.T) {
 func TestGenerateSeatingQueueWaitsAndSucceeds(t *testing.T) {
 	entered := make(chan struct{})
 	release := make(chan struct{})
-	srv := newTestServer("", 1, func(_ ga.Request) ([]ga.Response, float64, int) {
+	srv := newTestServer("", 1, func(_ Request) ([]SeatResponse, float64, int, error) {
 		select {
 		case <-entered:
 		default:
 			close(entered)
 		}
 		<-release
-		return []ga.Response{{SeatID: 0, Row: 0, Column: 0, Student: "A", StudentID: 1}}, 0.9, 5
+		return []SeatResponse{{SeatID: 0, Row: 0, Column: 0, Student: "A", StudentID: 1}}, 0.9, 5, nil
 	})
 	srv.acquireTimeout = time.Second
 	handler := srv.routes()
@@ -240,9 +240,23 @@ func TestGenerateSeatingQueueWaitsAndSucceeds(t *testing.T) {
 	}
 }
 
+func TestGenerateSeatingSolverError(t *testing.T) {
+	handler := newTestServer("", 1, func(_ Request) ([]SeatResponse, float64, int, error) {
+		return nil, 0, 0, errors.New("boom")
+	}).routes()
+
+	req := httptest.NewRequest(http.MethodPost, "/generate-seating", bytes.NewReader(validJSONBody()))
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("expected status 500, got %d", rec.Code)
+	}
+}
+
 func TestGenerateSeatingNilResult(t *testing.T) {
-	handler := newTestServer("", 1, func(_ ga.Request) ([]ga.Response, float64, int) {
-		return nil, 0, 0
+	handler := newTestServer("", 1, func(_ Request) ([]SeatResponse, float64, int, error) {
+		return nil, 0, 0, nil
 	}).routes()
 
 	req := httptest.NewRequest(http.MethodPost, "/generate-seating", bytes.NewReader(validJSONBody()))
