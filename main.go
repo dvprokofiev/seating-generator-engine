@@ -7,7 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
@@ -26,23 +26,36 @@ const (
 	defaultAcquireTimeout = 15 * time.Second
 )
 
+// `statusRecorder` wraps `http.ResponseWriter` to capture the written HTTP status code
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (r *statusRecorder) WriteHeader(code int) {
+	r.status = code
+	r.ResponseWriter.WriteHeader(code)
+}
+
 // `Server` holds HTTP handler dependencies and concurrency state
 type Server struct {
 	allowedOrigin  string
 	sem            chan struct{}
 	acquireTimeout time.Duration
+	logger         *slog.Logger
+	metrics        *serverMetrics
 	solve          func(Request) ([]SeatResponse, float64, int, error)
 }
 
 func main() {
-	log.SetFlags(log.LstdFlags)
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	_ = godotenv.Load(".env")
 	port := os.Getenv("PORT")
 	if port == "" {
-		log.Println("No PORT env found, defaulting to 5000")
 		port = "5000"
+		logger.Info("using default port", "port", port)
 	} else {
-		log.Printf("Using PORT from environment: %s", port)
+		logger.Info("using port from environment", "port", port)
 	}
 
 	budget := defaultSolveBudget
@@ -54,6 +67,8 @@ func main() {
 		allowedOrigin:  os.Getenv("ALLOWED_ORIGIN"),
 		sem:            make(chan struct{}, runtime.NumCPU()),
 		acquireTimeout: defaultAcquireTimeout,
+		logger:         logger,
+		metrics:        newServerMetrics(),
 		solve: func(req Request) ([]SeatResponse, float64, int, error) {
 			return solveSeating(req, solveConfig{
 				Budget: budget,
@@ -75,7 +90,7 @@ func main() {
 
 	errCh := make(chan error, 1)
 	go func() {
-		log.Printf("Server starting on port %s...", port)
+		logger.Info("server starting", "port", port, "budget_ms", budget.Milliseconds())
 		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
@@ -83,15 +98,17 @@ func main() {
 
 	select {
 	case err := <-errCh:
-		log.Fatalf("Server error: %v", err)
+		logger.Error("server error", "err", err)
+		os.Exit(1)
 	case <-ctx.Done():
-		log.Println("Shutdown signal received, stopping server...")
+		logger.Info("shutdown signal received")
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 		defer cancel()
 		if err := httpSrv.Shutdown(shutdownCtx); err != nil {
-			log.Fatalf("Graceful shutdown failed: %v", err)
+			logger.Error("graceful shutdown failed", "err", err)
+			os.Exit(1)
 		}
-		log.Println("Server stopped gracefully")
+		logger.Info("server stopped gracefully")
 	}
 }
 
@@ -99,11 +116,19 @@ func main() {
 func (s *Server) routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", s.healthHandler)
+	mux.Handle("/metrics", s.metrics.handler())
 	mux.HandleFunc("/generate-seating", func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
-		log.Printf("IN: %s %s from %s", r.Method, r.URL.Path, r.RemoteAddr)
-		s.generateSeatingHandler(w, r)
-		log.Printf("OUT: Completed in %v", time.Since(start))
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		s.generateSeatingHandler(rec, r)
+		s.metrics.requestsTotal.WithLabelValues(strconv.Itoa(rec.status)).Inc()
+		s.logger.Info("http request",
+			"method", r.Method,
+			"path", r.URL.Path,
+			"status", rec.status,
+			"duration_ms", time.Since(start).Milliseconds(),
+			"remote_addr", r.RemoteAddr,
+		)
 	})
 	return mux
 }
@@ -116,7 +141,7 @@ func (s *Server) healthHandler(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	if _, err := w.Write([]byte("{\"status\":\"ok\"}\n")); err != nil {
-		log.Printf("Health Write Error: %v", err)
+		s.logger.Error("health write failed", "err", err)
 	}
 }
 
@@ -142,7 +167,7 @@ func (s *Server) generateSeatingHandler(w http.ResponseWriter, r *http.Request) 
 	var req Request
 	decoder := json.NewDecoder(r.Body)
 	if err := decoder.Decode(&req); err != nil {
-		log.Printf("JSON Decode Error: %v", err)
+		s.logger.Warn("json decode error", "err", err)
 		var maxBytesErr *http.MaxBytesError
 		if errors.As(err, &maxBytesErr) {
 			http.Error(w, "Request body too large", http.StatusRequestEntityTooLarge)
@@ -153,8 +178,8 @@ func (s *Server) generateSeatingHandler(w http.ResponseWriter, r *http.Request) 
 	}
 
 	if err := validateRequest(req); err != nil {
+		s.logger.Warn("request validation failed", "students", len(req.Students), "err", err)
 		http.Error(w, err.Error(), http.StatusBadRequest)
-		log.Printf("Task: %d - canceled - %v", len(req.Students), err)
 		return
 	}
 
@@ -165,32 +190,47 @@ func (s *Server) generateSeatingHandler(w http.ResponseWriter, r *http.Request) 
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 
+	waitStart := time.Now()
 	select {
 	case s.sem <- struct{}{}:
-		defer func() { <-s.sem }()
+		s.metrics.queueWait.Observe(time.Since(waitStart).Seconds())
+		s.metrics.inflight.Inc()
+		defer func() {
+			s.metrics.inflight.Dec()
+			<-s.sem
+		}()
 	case <-r.Context().Done():
-		log.Printf("Task: %d - canceled - client disconnected while waiting", len(req.Students))
+		s.logger.Info("client disconnected while waiting in queue", "students", len(req.Students))
 		return
 	case <-timer.C:
+		s.logger.Warn("queue wait timeout", "students", len(req.Students), "timeout", timeout)
 		http.Error(w, "Server is busy, please try again later", http.StatusServiceUnavailable)
-		log.Printf("Task: %d - rejected - queue timeout", len(req.Students))
 		return
 	}
 
-	log.Printf("Task: %d students, config %dx%d",
-		len(req.Students), req.ClassConfig.Rows, req.ClassConfig.Columns)
+	solveStart := time.Now()
 	seating, fitness, iters, err := s.solve(req)
+	s.metrics.solveDuration.Observe(time.Since(solveStart).Seconds())
 	if err != nil {
-		log.Printf("Solver Error: %v", err)
+		s.logger.Error("solver failed", "students", len(req.Students), "err", err)
 		http.Error(w, "Failed to generate seating", http.StatusInternalServerError)
 		return
 	}
 	if seating == nil {
-		log.Println("Solver returned nil seating")
+		s.logger.Warn("solver returned nil seating", "students", len(req.Students))
 		http.Error(w, "Invalid input or no solution found", http.StatusBadRequest)
 		return
 	}
-	log.Printf("Solved: Fitness=%f, took %d iterations", fitness, iters)
+
+	s.logger.Info("seating generated",
+		"students", len(req.Students),
+		"rows", req.ClassConfig.Rows,
+		"cols", req.ClassConfig.Columns,
+		"desk_type", req.ClassConfig.normalizedDeskType(),
+		"fitness", fitness,
+		"iterations", iters,
+	)
+
 	response := Response{
 		Seating: seating,
 		Fitness: fitness,
@@ -200,13 +240,13 @@ func (s *Server) generateSeatingHandler(w http.ResponseWriter, r *http.Request) 
 
 	payload, err := json.Marshal(response)
 	if err != nil {
-		log.Printf("Response Marshal Error: %v", err)
+		s.logger.Error("response marshal failed", "err", err)
 		http.Error(w, "Failed to encode response", http.StatusInternalServerError)
 		return
 	}
 
 	w.Header().Set("Content-Type", "application/json")
 	if _, err := w.Write(payload); err != nil {
-		log.Printf("Response Write Error: %v", err)
+		s.logger.Error("response write failed", "err", err)
 	}
 }

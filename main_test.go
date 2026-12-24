@@ -7,6 +7,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -24,6 +26,8 @@ func newTestServer(allowedOrigin string, maxConcurrent int, solve func(Request) 
 		allowedOrigin:  allowedOrigin,
 		sem:            make(chan struct{}, maxConcurrent),
 		acquireTimeout: 50 * time.Millisecond,
+		logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+		metrics:        newServerMetrics(),
 		solve:          solve,
 	}
 }
@@ -251,6 +255,37 @@ func TestGenerateSeatingSolverError(t *testing.T) {
 
 	if rec.Code != http.StatusInternalServerError {
 		t.Fatalf("expected status 500, got %d", rec.Code)
+	}
+}
+
+func TestMetricsEndpoint(t *testing.T) {
+	handler := newTestServer("", 1, nil).routes()
+
+	postReq := httptest.NewRequest(http.MethodPost, "/generate-seating", bytes.NewReader(validJSONBody()))
+	postRec := httptest.NewRecorder()
+	handler.ServeHTTP(postRec, postReq)
+	if postRec.Code != http.StatusOK {
+		t.Fatalf("expected status 200, got %d", postRec.Code)
+	}
+
+	metricsReq := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	metricsRec := httptest.NewRecorder()
+	handler.ServeHTTP(metricsRec, metricsReq)
+	if metricsRec.Code != http.StatusOK {
+		t.Fatalf("expected metrics status 200, got %d", metricsRec.Code)
+	}
+
+	body := metricsRec.Body.String()
+	want := []string{
+		`seating_requests_total{status="200"} 1`,
+		`seating_solve_duration_seconds_count 1`,
+		`seating_queue_wait_seconds_count 1`,
+		`seating_inflight_requests 0`,
+	}
+	for _, needle := range want {
+		if !strings.Contains(body, needle) {
+			t.Fatalf("expected metrics output to contain %q", needle)
+		}
 	}
 }
 
