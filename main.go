@@ -9,10 +9,7 @@ import (
 	"log"
 	"net/http"
 	"os"
-	"seating-generator/arrangio"
 	"seating-generator/ga"
-	"strconv"
-	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -98,33 +95,13 @@ func generateSeatingHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	log.Printf("Task: %d students, config %dx%d",
 		len(req.Students), req.ClassConfig.Rows, req.ClassConfig.Columns)
-
-	engine := strings.ToLower(r.URL.Query().Get("engine"))
-	if engine == "" {
-		engine = strings.ToLower(os.Getenv("ENGINE"))
-	}
-	if engine == "" {
-		engine = "arrangio"
-	}
-
-	var seating []ga.Response
-	var fitness float64
-	var iters int
-	if engine == "ga" {
-		seating, fitness, iters = ga.RunGA(req)
-	} else {
-		budget := 100 * time.Millisecond
-		if ms, err := strconv.Atoi(os.Getenv("ARRANGIO_BUDGET_MS")); err == nil && ms > 0 {
-			budget = time.Duration(ms) * time.Millisecond
-		}
-		seating, fitness, iters = arrangio.Run(req, budget)
-	}
+	seating, fitness, totalGens := ga.RunGA(req)
 	if seating == nil {
-		log.Printf("%s returned nil seating", engine)
+		log.Println("GA returned nil seating")
 		http.Error(w, "Invalid input or no solution found", http.StatusBadRequest)
 		return
 	}
-	log.Printf("Solved (%s): Fitness=%f, took %d iterations/generations", engine, fitness, iters)
+	log.Printf("Solved: Fitness=%f, took %d generations", fitness, totalGens)
 	response := Response{
 		Seating: seating,
 		Fitness: fitness,
